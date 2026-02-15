@@ -13,37 +13,56 @@ import (
 
 const mutexName = "Global\\TaskNotifier_SingleInstance"
 
+var (
+	kernel32           = windows.NewLazySystemDLL("kernel32.dll")
+	procCreateMutexW   = kernel32.NewProc("CreateMutexW")
+)
+
+const errorAlreadyExists = 183 // ERROR_ALREADY_EXISTS
+
 // Lock acquires a system-wide named mutex. If another instance already
 // holds it, that instance is terminated first so the new one takes over.
 // Returns a release function that must be called on exit.
 func Lock() (release func(), err error) {
-	name, err := windows.UTF16PtrFromString(mutexName)
+	namePtr, err := windows.UTF16PtrFromString(mutexName)
 	if err != nil {
 		return nil, fmt.Errorf("utf16 conversion: %w", err)
 	}
 
-	handle, err := windows.CreateMutex(nil, false, name)
-	if err == nil {
-		// No other instance — we got the mutex immediately.
-		return closerFunc(handle), nil
+	// Call CreateMutexW directly so we can inspect the last error code.
+	// Go's windows.CreateMutex wrapper discards ERROR_ALREADY_EXISTS
+	// because the handle is valid in that case.
+	handle, _, lastErr := procCreateMutexW.Call(
+		0,                              // lpMutexAttributes
+		0,                              // bInitialOwner = false
+		uintptr(unsafe.Pointer(namePtr)),
+	)
+
+	if handle == 0 {
+		return nil, fmt.Errorf("CreateMutex failed: %v", lastErr)
 	}
 
-	// Another instance holds the mutex. Kill it and retry.
-	killOtherInstances()
-	time.Sleep(500 * time.Millisecond)
+	if lastErr.(windows.Errno) == errorAlreadyExists {
+		// Another instance is running. Close our duplicate handle,
+		// kill the old process, wait for it to exit, then create fresh.
+		windows.CloseHandle(windows.Handle(handle))
 
-	handle, err = windows.CreateMutex(nil, false, name)
-	if err != nil {
-		return nil, fmt.Errorf("could not acquire mutex after killing old instance: %w", err)
+		killOtherInstances()
+		time.Sleep(500 * time.Millisecond)
+
+		handle, _, lastErr = procCreateMutexW.Call(
+			0, 0, uintptr(unsafe.Pointer(namePtr)),
+		)
+		if handle == 0 {
+			return nil, fmt.Errorf("CreateMutex failed after kill: %v", lastErr)
+		}
 	}
-	return closerFunc(handle), nil
-}
 
-func closerFunc(handle windows.Handle) func() {
+	h := windows.Handle(handle)
 	return func() {
-		windows.ReleaseMutex(handle)
-		windows.CloseHandle(handle)
-	}
+		windows.ReleaseMutex(h)
+		windows.CloseHandle(h)
+	}, nil
 }
 
 // killOtherInstances terminates all other processes with the same executable name.
